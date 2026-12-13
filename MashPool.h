@@ -34,7 +34,6 @@ freely, subject to the following restrictions:
 class MashPool
 {
 public:
-
 	MashPool(size_t threadCount = std::thread::hardware_concurrency());
 
 	// joins all worker threads
@@ -50,36 +49,62 @@ public:
 	auto addTaskFuture(F&& f, Args&&... args)
 		-> std::future<std::invoke_result_t<F, Args...>>;
 
+	template<class F>
+	void addTask(int priority, F&& f);
+
+	template<class F, class... Args>
+	void addTask(int priority, F&& f, Args&&... args);
+
+	template<class F, class... Args>
+	auto addTaskFuture(int priority, F&& f, Args&&... args)
+		-> std::future<std::invoke_result_t<F, Args...>>;
+
 	// waits until all tasks have been completed
 	void wait();
 
 private:
+	struct Task
+	{
+		int priority;
+		uint64_t seq;
+		mutable std::move_only_function<void()> task;
+
+		struct Cmp
+		{
+			bool operator()(const Task& a, const Task& b) const
+			{
+				return a.priority != b.priority ? a.priority > b.priority : a.seq > b.seq;
+			}
+		};
+	};
 
 	std::vector<std::thread> workers;
 
-	std::queue<std::move_only_function<void()>> tasks;
-	std::atomic_uint taskCount;
+	std::priority_queue<Task, std::vector<Task>, Task::Cmp> tasks;
+	std::atomic<uint32_t> taskCount;
 
 	// synchronization
 	std::mutex queueMutex;
 	std::condition_variable condition;
-	bool stop;
+	bool stop = false;
+
+	// a counter so that tasks with the same priority number get priority based on when they were added instead
+	uint64_t seq = 0;
 };
 
 inline MashPool::MashPool(size_t threadCount)
-	: stop{ false }
 {
 	for (size_t i = 0; i < threadCount; ++i)
 	{
 		workers.emplace_back(
 			[this]
 			{
-				for (;;)
+				while (true)
 				{
 					std::move_only_function<void()> task;
 
 					{
-						std::unique_lock<std::mutex> lock{ this->queueMutex };
+						std::unique_lock lock{ this->queueMutex };
 						this->condition.wait(lock,
 							[this] {
 								return this->stop || !this->tasks.empty();
@@ -91,7 +116,7 @@ inline MashPool::MashPool(size_t threadCount)
 							return;
 						}
 
-						task = std::move(this->tasks.front());
+						task = std::move(this->tasks.top().task);
 						this->tasks.pop();
 					}
 
@@ -120,7 +145,7 @@ inline MashPool::~MashPool()
 }
 
 template<class F>
-inline void MashPool::addTask(F&& f)
+inline void MashPool::addTask(int priority, F&& f)
 {
 	// increment "taskCount" before doing anything
 	++taskCount;
@@ -131,13 +156,13 @@ inline void MashPool::addTask(F&& f)
 		// don't allow enqueueing after stopping the pool
 		assert(!stop);
 
-		tasks.emplace(std::move(f));
+		tasks.emplace(priority, seq++, std::forward<F>(f));
 	}
 	condition.notify_one();
 }
 
 template<class F, class... Args>
-void MashPool::addTask(F&& f, Args&&... args)
+void MashPool::addTask(int priority, F&& f, Args&&... args)
 {
 	// increment "taskCount" before doing anything
 	++taskCount;
@@ -148,13 +173,13 @@ void MashPool::addTask(F&& f, Args&&... args)
 		// don't allow enqueueing after stopping the pool
 		assert(!stop);
 
-		tasks.emplace(std::bind(std::forward<F>(f), std::forward<Args>(args)...));
+		tasks.emplace(priority, seq++, std::bind(std::forward<F>(f), std::forward<Args>(args)...));
 	}
 	condition.notify_one();
 }
 
 template<class F, class... Args>
-auto MashPool::addTaskFuture(F&& f, Args&&... args)
+auto MashPool::addTaskFuture(int priority, F&& f, Args&&... args)
 -> std::future<std::invoke_result_t<F, Args...>>
 {
 	// increment "taskCount" before doing anything
@@ -176,11 +201,30 @@ auto MashPool::addTaskFuture(F&& f, Args&&... args)
 		// don't allow tasks to be queued when the pool has been stopped
 		assert(!stop);
 
-		tasks.emplace([task = std::move(task)]() { (*task)(); });
+		tasks.emplace(priority, seq++, [task = std::move(task)]() { (*task)(); });
 	}
 	condition.notify_one();
 
 	return res;
+}
+
+template<class F>
+inline void MashPool::addTask(F&& f)
+{
+	return addTask(0, std::forward<F>(f));
+}
+
+template<class F, class... Args>
+void MashPool::addTask(F&& f, Args&&... args)
+{
+	return addTask(0, std::forward<F>(f), std::forward<Args>(args)...);
+}
+
+template<class F, class... Args>
+auto MashPool::addTaskFuture(F&& f, Args&&... args)
+-> std::future<std::invoke_result_t<F, Args...>>
+{
+	return addTaskFuture(0, std::forward<F>(f), std::forward<Args>(args)...);
 }
 
 inline void MashPool::wait()
